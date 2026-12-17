@@ -52,7 +52,6 @@ namespace ClientSimNet
             _possessed = on;
             if (on) { _modeBefore = mode == Mode.Controlled ? Mode.Idle : mode; mode = Mode.Controlled; }
             else mode = _modeBefore;
-            foreach (var r in GetComponentsInChildren<Renderer>(true)) r.forceRenderingOff = on;
         }
 
         public void Teleport(Vector3 position, Quaternion rotation)

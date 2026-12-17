@@ -155,6 +155,14 @@ namespace ClientSimNet
                 var o = holder.GetComponentsInChildren<Transform>(true);
                 var t = _template.GetComponentsInChildren<Transform>(true);
                 for (int i = 1; i < o.Length && i < t.Length; i++) _templOrig[t[i]] = o[i];
+                // PlayerObjects ClientSim already spawned (yours) aren't part of the scene: SyncPlayerObjects gives each world its own
+                var spawned = new HashSet<GameObject>(SpawnedPlayerObjects().Select(s => s.inst));
+                foreach (var tc in _templOrig.Where(kv => kv.Key && kv.Value && spawned.Contains(kv.Value.gameObject)).Select(kv => kv.Key).ToArray())
+                {
+                    if (!tc) continue; // went with its parent
+                    foreach (var x in tc.GetComponentsInChildren<Transform>(true)) _templOrig.Remove(x);
+                    DestroyImmediate(tc.gameObject);
+                }
             }
             finally
             {
@@ -299,18 +307,22 @@ namespace ClientSimNet
             var players = VRCPlayerApi.AllPlayers.Where(p => p != null).ToList();
             var viewed = Pov && !Pov.IsLocal ? WorldOfPlayer(Pov.PlayerId) : null;
             var cam = viewed == null ? null : Camera.allCameras.Where(c => c.enabled && (c.cullingMask & 1) != 0).OrderByDescending(c => c.depth).FirstOrDefault();
+            // ClientSim's bodies of remote players live in your scene, at the pose you receive: only your view shows them
+            // (a remote world draws its ghosts instead; both = doubled bodies, and your own in front of your camera)
+            foreach (var p in players)
+                if (!p.isLocal && p.gameObject)
+                    foreach (var r in p.gameObject.GetComponentsInChildren<Renderer>(true)) r.forceRenderingOff = viewed != null || p == _possessed?.Player;
             foreach (var w in _worldByPlayer.Values)
             {
                 if (!w.Root || w.Player == null) continue;
-                foreach (var id in w.Ghosts.Keys.Where(id => id == w.Player.playerId || players.All(p => p.playerId != id)).ToArray())
+                foreach (var id in w.Ghosts.Keys.Where(id => players.All(p => p.playerId != id)).ToArray())
                 { if (w.Ghosts[id]) Destroy(w.Ghosts[id].gameObject); w.Ghosts.Remove(id); }
                 foreach (var p in players)
                 {
-                    if (p == w.Player) continue;
                     if (!w.Ghosts.TryGetValue(p.playerId, out var g) || !g) w.Ghosts[p.playerId] = g = MakeGhost(w, p);
                     var pup = p.isLocal || !p.gameObject ? null : p.gameObject.GetComponent<NetSimPuppet>();
                     if (pup) g.SetPositionAndRotation(pup.SimPosition, pup.SimRotation); else g.SetPositionAndRotation(PosOf(p), RotOf(p));
-                    bool show = w == viewed;
+                    bool show = w == viewed && (p != w.Player || Pov.ThirdPerson); // their own body: only seen from behind
                     foreach (var r in g.GetComponentsInChildren<Renderer>()) r.forceRenderingOff = !show;
                     if (show && cam) g.GetChild(1).rotation = cam.transform.rotation;
                 }
@@ -350,9 +362,22 @@ namespace ClientSimNet
                 // Your scene's object leads, except what the player you control owns: their copy leads then.
                 bool lead = w == _possessed;
                 foreach (var (o, c) in w.ObjectSyncs)
-                    if (o && c) { if (lead && OwnsOn(id, o.gameObject)) Follow(o, c); else Follow(c, o); }
+                {
+                    if (!o || !c) continue;
+                    c.TryGetComponent<Rigidbody>(out var crb);
+                    if (lead && OwnsOn(id, o.gameObject)) { if (crb && _copyKin.Remove(crb, out var k)) crb.isKinematic = k; Follow(o, c); }
+                    else
+                    {
+                        // a copy that follows must not fall/collide on its own in that world's physics
+                        if (crb && !_copyKin.ContainsKey(crb)) { _copyKin[crb] = crb.isKinematic; crb.isKinematic = true; }
+                        Follow(c, o);
+                    }
+                }
             }
         }
+
+        /// <summary>ObjectSync copies made kinematic while they follow, with their own value (back when their player's copy leads).</summary>
+        readonly Dictionary<Rigidbody, bool> _copyKin = new Dictionary<Rigidbody, bool>();
 
         static void Follow(Transform t, Transform src)
         {
@@ -501,11 +526,15 @@ namespace ClientSimNet
             if (w == _possessed) return;
             var local = _oLocal?.Invoke();
             if (!Utilities.IsValid(local)) return;
+            VRC_Pickup keep = null; // what the player you leave holds: their puppet keeps holding it
             foreach (var hand in new[] { VRC_Pickup.PickupHand.Left, VRC_Pickup.PickupHand.Right })
             {
                 var held = local.GetPickupInHand(hand);
-                if (held) held.Drop(); // a pickup can't stay in a hand that changes worlds
+                if (!held) continue;
+                if (_possessed != null && WorldOf(held.gameObject) == _possessed) keep = held;
+                held.Drop(); // a pickup can't stay in a hand that changes worlds
             }
+
             var active = SceneManager.GetActiveScene();
             if (_possessed != null)
             {
@@ -513,6 +542,7 @@ namespace ClientSimNet
                 _possessed = null;
                 if (pw.Puppet) { pw.Puppet.Teleport(_oPos(local), _oRot(local)); pw.Puppet.SetPossessed(false); }
                 if (pw.Root && pw.Scene.IsValid()) SceneManager.MoveGameObjectToScene(pw.Root, pw.Scene);
+                if (keep && pw.Puppet) pw.Puppet.Grab((VRC_Pickup)Orig(keep)); // ponytail: re-grab, so their Udon sees OnDrop + OnPickup
             }
             else if (w != null) // leaving your body
             {
