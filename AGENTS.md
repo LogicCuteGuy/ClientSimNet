@@ -191,16 +191,20 @@ Gotchas the real SDK enforces (ClientSim Net keeps them): a behaviour with sync 
 network events ("Unable to send network event ... SyncType 'None'"), use `NoVariableSync`; changing
 `[UdonBehaviourSyncMode]` in the script doesn't update UdonBehaviours already in the scene, so re-check them.
 Not like the real game:
-- Remote worlds step their own physics scene (rigidbodies, collisions, OnCollision/OnTrigger in their Udon),
-  but Udon `Physics.Raycast` etc. there query your scene, and the puppet's body isn't in its world (no player
+- Remote worlds step their own physics scene (rigidbodies, collisions, OnCollision/OnTrigger in their Udon), and
+  Udon `Physics` queries there (Raycast, Linecast, Sphere/Capsule/BoxCast, Overlap*, Check*, *All, *NonAlloc) ask that
+  physics scene (*All/Overlap return at most 256 hits). The puppet's body isn't in its world (no player
   collider/OnPlayerTrigger there). ObjectSync copies are kinematic and follow your scene's object (where its
   physics runs), without their own interpolation. No cameras/audio listeners in remote worlds.
 - PlayerObjects: every world spawns its own copy of every player's objects (fresh from its template, right
   after ClientSim spawns yours); `FindComponentInPlayerObjects` there returns that world's copy, and
-  `GoIn`/`UbIn` reach it. VRCInstantiate in a remote world spawns into your scene.
+  `GoIn`/`UbIn` reach it. VRCInstantiate spawns into the world of the client that called it (hidden when you
+  view another one).
 - Ownership changes are global at once (except a puppet's own pending takeover); `OnOwnershipTransferred`
   reaches remote worlds when it reaches you.
-- Player APIs other than `TeleportTo` (Immobilize, SetWalkSpeed, ...) on a puppet do nothing (ClientSim warns).
+- A puppet's own Udon can set its locomotion (`Immobilize`, `Set/GetWalkSpeed`, `RunSpeed`, `StrafeSpeed`,
+  `JumpImpulse`, `GravityStrength`, `SetVelocity`/`GetVelocity`); puppets start with yours. Other player APIs
+  (avatar scaling, voice, tags...) on a puppet do nothing. Puppets walk at walk speed (run/strafe are stored only).
 - Each player's world costs a full scene copy (CPU/memory scale with players).
 - While you control someone: ClientSim's events that carry the local player (OnPlayerTriggerEnter, pickup
   `currentPlayer`, station events) pass **you**, not them; objects your Udon spawns without a parent then land in
@@ -208,7 +212,8 @@ Not like the real game:
 - Puppets have no wall collision (they only follow the floor); voice/avatars are not simulated.
 
 - Sync sizes (yours and puppets') are a per-type estimate, not real wire bytes.
-- No VRCObjectPool spawning by puppets (use Take ownership on the pool object).
+- VRCObjectPool: the owner's `TryToSpawn`/`Return` (yours or a puppet's, in its world) reaches every client as
+  one reliable 8 B message per object; late joiners get the pool's state. Real VRChat sends the whole pool state.
 - Puppets taking a pickup back from each other mid-hold can glitch.
 - SDK internals (`NetworkCalling.SendCustomNetworkEventProxy`, `WithNetworkCallingContext`) are reached
   by reflection; after an SDK update, run the EditMode tests first; `Sdk_*` tests fail if they moved.

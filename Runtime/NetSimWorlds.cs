@@ -246,7 +246,7 @@ namespace ClientSimNet
                 _mainPO.Clear(); _mainPO.UnionWith(spawned.Select(s => s.inst));
                 _mainVis?.Show(true); // rebuilt below; ApplyView hides again in the same frame
                 _mainVis = new Visuals(_templOrig.Values.Where(x => x).Select(x => x.gameObject)
-                    .Concat(_mainPO.SelectMany(i => i.GetComponentsInChildren<Transform>(true)).Select(x => x.gameObject)));
+                    .Concat(_mainPO.Concat(_yourSpawns).Where(i => i).SelectMany(i => i.GetComponentsInChildren<Transform>(true)).Select(x => x.gameObject)));
                 ApplyView();
             }
             foreach (var w in _worldByPlayer.Values.ToArray())
@@ -288,6 +288,7 @@ namespace ClientSimNet
                 var o = orig;
                 SendNet(owner, me, "Sync", Channel.Reliable, EstimateBytes(src), $"(late-join) {Path(orig)}", sentAt => Receive(me, o, json, sentAt, owner), 0, orig.gameObject);
             }
+            SendPools(me);
         }
 
         /// <summary>Each world has its own physics scene; step it like Unity steps yours (rigidbodies, collisions, triggers).</summary>
@@ -412,15 +413,18 @@ namespace ClientSimNet
 
         internal class Visuals
         {
-            readonly Renderer[] _r; readonly Behaviour[] _b; readonly AudioSource[] _a;
+            readonly List<Renderer> _r = new List<Renderer>(); readonly List<Behaviour> _b = new List<Behaviour>(); readonly List<AudioSource> _a = new List<AudioSource>();
             readonly HashSet<Behaviour> _hidden = new HashSet<Behaviour>();
 
-            public Visuals(IEnumerable<GameObject> gos)
+            public Visuals(IEnumerable<GameObject> gos) => Add(gos);
+
+            /// <summary>Objects spawned later (VRCInstantiate) join the world they were spawned in.</summary>
+            public void Add(IEnumerable<GameObject> gos)
             {
                 var list = gos.Where(g => g).ToList();
-                _r = list.SelectMany(g => g.GetComponents<Renderer>()).ToArray();
-                _b = list.SelectMany(g => g.GetComponents<Light>().Cast<Behaviour>().Concat(g.GetComponents<Canvas>())).ToArray();
-                _a = list.SelectMany(g => g.GetComponents<AudioSource>()).ToArray();
+                _r.AddRange(list.SelectMany(g => g.GetComponents<Renderer>()));
+                _b.AddRange(list.SelectMany(g => g.GetComponents<Light>().Cast<Behaviour>().Concat(g.GetComponents<Canvas>())));
+                _a.AddRange(list.SelectMany(g => g.GetComponents<AudioSource>()));
             }
 
             public void Show(bool on)
@@ -503,7 +507,7 @@ namespace ClientSimNet
         }
 
         /// <summary>Your scene's roots plus PlayerObjects ClientSim spawned at the root (their template is a root object).</summary>
-        IEnumerable<GameObject> YourRoots() => _mainRoots.Concat(_mainPO.Where(i => i && !i.transform.parent));
+        IEnumerable<GameObject> YourRoots() => _mainRoots.Concat(_mainPO.Concat(_yourSpawns).Where(i => i && !i.transform.parent));
 
         // ---------------------------------------------------------------- control a player with ClientSim's own player
 
@@ -580,6 +584,71 @@ namespace ClientSimNet
             var local = _oLocal();
             if (pl == local) return _yourRot;
             return pl == _possessed.Player && Ctx == _possessed ? _oRot(local) : _oRot(pl);
+        }
+
+        // ---------------------------------------------------------------- VRCObjectPool per world
+
+        /// <summary>
+        /// A pool's spawn/return happens on its owner's client and reaches the others over the network. ClientSim only
+        /// knows your scene's pools (its helper throws for a world's copy), so it only hears about those.
+        /// </summary>
+        void HookPools()
+        {
+            void Wrap(System.Reflection.FieldInfo f, bool spawned)
+            {
+                var orig = (Action<VRCObjectPool, int>)f.GetValue(null);
+                f.SetValue(null, (Action<VRCObjectPool, int>)((pool, i) =>
+                {
+                    if (WorldOf(pool.gameObject) == null) orig?.Invoke(pool, i);
+                    OnPool(pool, i, spawned);
+                }));
+                _unhook.Add(alive => f.SetValue(null, alive ? orig : null));
+            }
+            var t = typeof(VRCObjectPool);
+            Wrap(t.GetField(nameof(VRCObjectPool.OnSpawn)), true);
+            Wrap(t.GetField(nameof(VRCObjectPool.OnReturn)), false);
+            var init = t.GetField(nameof(VRCObjectPool.OnInit));
+            var oInit = (Action<VRCObjectPool>)init.GetValue(null);
+            init.SetValue(null, (Action<VRCObjectPool>)(pool => { if (WorldOf(pool.gameObject) == null) oInit?.Invoke(pool); }));
+            _unhook.Add(alive => init.SetValue(null, alive ? oInit : null));
+        }
+
+        void OnPool(VRCObjectPool pool, int index, bool spawned)
+        {
+            int from = ClientOf(pool);
+            var orig = (VRCObjectPool)Orig(pool);
+            if (!orig || !OwnsOn(from, orig.gameObject)) return; // a non-owner's change stays local, like VRChat
+            foreach (int to in OtherIds(from))
+                SendNet(from, to, "Sync", Channel.Reliable, 8, $"{Path(orig)} {(spawned ? "spawn" : "return")} [{index}]",
+                    _ => SetPoolItem(orig, to, index, spawned), 0, orig.gameObject);
+        }
+
+        void SetPoolItem(VRCObjectPool orig, int client, int index, bool active)
+        {
+            var pool = orig;
+            if (client != Transport.localId)
+            {
+                var w = WorldOfPlayer(client);
+                pool = w != null ? CompIn(orig, w) as VRCObjectPool : null;
+                if (pool == orig) return; // their world has no copy (CompIn falls back to yours)
+            }
+            if (pool && pool.Pool != null && index < pool.Pool.Length && pool.Pool[index])
+                pool.Pool[index].SetActive(active);
+        }
+
+        /// <summary>Late join: the owner's copy of every pool tells the newcomer which objects are out.</summary>
+        void SendPools(int to)
+        {
+            foreach (var orig in FindObjectsOfType<VRCObjectPool>(true).Where(p => WorldOf(p.gameObject) == null))
+            {
+                int owner = RawOwnerId(orig.gameObject);
+                if (owner == to || owner < 0) continue;
+                var src = owner == Transport.localId ? orig : GoIn(orig.gameObject, owner)?.GetComponent<VRCObjectPool>();
+                if (!src || src.Pool == null) continue;
+                var states = src.Pool.Select(g => g && g.activeSelf).ToArray();
+                SendNet(owner, to, "Sync", Channel.Reliable, 4 + (states.Length + 7) / 8, $"(late-join) {Path(orig)} pool",
+                    _ => { for (int i = 0; i < states.Length; i++) SetPoolItem(orig, to, i, states[i]); }, 0, orig.gameObject);
+            }
         }
 
         // ---------------------------------------------------------------- isLocal per world

@@ -56,7 +56,7 @@ namespace ClientSimNet
         Func<VRCPlayerApi> _oLocal; Func<bool> _oIsMaster; Func<GameObject, VRCPlayerApi> _oGetOwner;
         Func<VRCPlayerApi, GameObject, bool> _oIsOwner, _oPIsOwner;
         Action<VRCPlayerApi, Vector3, Quaternion> _oTp;
-        Action<VRCPlayerApi, bool> _oImm;
+        readonly List<Action<bool>> _unhook = new List<Action<bool>>(); // arg: ClientSim still alive
         Func<VRCPlayerApi, Component, Component> _oFindPO;
         readonly Dictionary<GameObject, int> _lastOwner = new Dictionary<GameObject, int>();
         readonly Dictionary<GameObject, NetSimPuppet> _pendingOwner = new Dictionary<GameObject, NetSimPuppet>(); // puppet already owns it on its own client
@@ -141,14 +141,47 @@ namespace ClientSimNet
             VRCPlayerApi._IsOwner = (pl, go) => IsOwnerOn(_oPIsOwner, pl, go);
             // their client teleports them; you see it when their next pose arrives
             VRCPlayerApi._TeleportTo = (pl, pos, rot) => { var w = Ctx; if (w != null && pl == w.Player) w.Puppet.Teleport(pos, rot); else _oTp?.Invoke(pl, pos, rot); };
-            // ClientSim throws for non-local players (crashes the puppet's Udon); on their own client it's legal, so no-op
-            _oImm = VRCPlayerApi._Immobilize;
-            VRCPlayerApi._Immobilize = (pl, on) => { var w = Ctx; if (w == null || pl != w.Player) _oImm?.Invoke(pl, on); };
+            HookLocomotion();
             _oPos = VRCPlayerApi._GetPosition; _oRot = VRCPlayerApi._GetRotation;
             VRCPlayerApi._GetPosition = PosOf; VRCPlayerApi._GetRotation = RotOf;
             PatchIsLocal(true);
+            PatchExterns(true);
+            HookPools();
             HooksInstalled = true;
             AddLog(LogType.Log, "Hooks installed (network events, RequestSerialization, per-player worlds).");
+        }
+
+        /// <summary>The puppet whose own client runs this call on itself (their Udon, about their own player), else null.</summary>
+        NetSimPuppet Self(VRCPlayerApi pl) { var w = Ctx; return w != null && pl != null && pl == w.Player ? w.Puppet : null; }
+
+        void Hook<T>(string field, Func<T, T> wrap) where T : class
+        {
+            var f = typeof(VRCPlayerApi).GetField(field, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                ?? throw new MissingMemberException($"VRCPlayerApi.{field} (SDK changed?)");
+            var orig = (T)f.GetValue(null);
+            f.SetValue(null, wrap(orig));
+            _unhook.Add(alive => f.SetValue(null, alive ? orig : null));
+        }
+
+        /// <summary>
+        /// A player's locomotion is set by their own client. ClientSim only knows yours (and throws or warns for a
+        /// remote player), so on a puppet's client these drive the puppet instead.
+        /// </summary>
+        void HookLocomotion()
+        {
+            void Speed(string name, Action<NetSimPuppet, float> set, Func<NetSimPuppet, float> get)
+            {
+                Hook<Action<VRCPlayerApi, float>>("_Set" + name, o => (pl, v) => { var p = Self(pl); if (p) set(p, v); else o?.Invoke(pl, v); });
+                Hook<Func<VRCPlayerApi, float>>("_Get" + name, o => pl => { var p = Self(pl); return p ? get(p) : o != null ? o(pl) : 0f; });
+            }
+            Speed("WalkSpeed", (p, v) => p.speed = v, p => p.speed);
+            Speed("RunSpeed", (p, v) => p.runSpeed = v, p => p.runSpeed);
+            Speed("StrafeSpeed", (p, v) => p.strafeSpeed = v, p => p.strafeSpeed);
+            Speed("JumpImpulse", (p, v) => p.jumpImpulse = v, p => p.jumpImpulse);
+            Speed("GravityStrength", (p, v) => p.gravityStrength = v, p => p.gravityStrength);
+            Hook<Action<VRCPlayerApi, bool>>("_Immobilize", o => (pl, on) => { var p = Self(pl); if (p) p.immobilized = on; else o?.Invoke(pl, on); });
+            Hook<Action<VRCPlayerApi, Vector3>>("_SetVelocity", o => (pl, v) => { var p = Self(pl); if (p) p.SetVelocity(v); else o?.Invoke(pl, v); });
+            Hook<Func<VRCPlayerApi, Vector3>>("_GetVelocity", o => pl => { var p = Self(pl); return p ? p.Velocity : o != null ? o(pl) : Vector3.zero; });
         }
 
         bool IsOwnerOn(Func<VRCPlayerApi, GameObject, bool> orig, VRCPlayerApi pl, GameObject go)
@@ -168,9 +201,11 @@ namespace ClientSimNet
             Networking._LocalPlayer = alive ? _oLocal : null; Networking._IsMaster = alive ? _oIsMaster : null; Networking._GetOwner = alive ? _oGetOwner : null;
             Networking._FindComponentInPlayerObjects = alive ? _oFindPO : null;
             Networking._IsOwner = alive ? _oIsOwner : null; VRCPlayerApi._IsOwner = alive ? _oPIsOwner : null; VRCPlayerApi._TeleportTo = alive ? _oTp : null;
-            VRCPlayerApi._Immobilize = alive ? _oImm : null;
+            foreach (var u in _unhook) u(alive);
+            _unhook.Clear();
             VRCPlayerApi._GetPosition = alive ? _oPos : null; VRCPlayerApi._GetRotation = alive ? _oRot : null;
             PatchIsLocal(false);
+            PatchExterns(false);
             HooksInstalled = false;
         }
 

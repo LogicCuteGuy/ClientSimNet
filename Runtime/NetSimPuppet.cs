@@ -15,7 +15,10 @@ namespace ClientSimNet
 
         public VRCPlayerApi Player { get; private set; }
         public Mode mode = Mode.Idle;
-        public float speed = 2f; // VRChat default walk speed
+        public float speed = 2f; // walk speed on their client (SetWalkSpeed in their Udon changes it)
+        /// <summary>Locomotion their own Udon set with VRCPlayerApi.Set* (their client only, like VRChat).</summary>
+        public float runSpeed = 4f, strafeSpeed = 2f, jumpImpulse = 3f, gravityStrength = 1f;
+        public bool immobilized;
         public VRC_Pickup Held { get; private set; }
         /// <summary>Where the player is on their own client (no latency). The visible transform is what you receive.</summary>
         public Vector3 SimPosition => _simPos;
@@ -27,7 +30,8 @@ namespace ClientSimNet
         float _nextPose, _nextWander;
         bool _hasPose;
         bool _heldWasKinematic, _heldLocalOnly;
-        float _vy, _gravity = 1f; bool _air;
+        float _vy; bool _air;
+        Vector3 _push, _walk;
         public bool Grounded => !_air;
 
         // VRChat reserved layers: Player (9) and PlayerLocal (10) are ignored when grounding.
@@ -39,7 +43,17 @@ namespace ClientSimNet
             Player = player;
             _simPos = _netPos = _home = _target = transform.position;
             _simRot = _netRot = transform.rotation;
+            var local = Networking.LocalPlayer; // worlds usually set these in Start on every client; yours is the start value
+            if (Utilities.IsValid(local) && local.isLocal)
+            {
+                speed = local.GetWalkSpeed(); runSpeed = local.GetRunSpeed(); strafeSpeed = local.GetStrafeSpeed();
+                jumpImpulse = local.GetJumpImpulse(); gravityStrength = local.GetGravityStrength();
+            }
         }
+
+        /// <summary>VRCPlayerApi.SetVelocity on their client: launches them (falls back to the floor with gravity).</summary>
+        public void SetVelocity(Vector3 v) { _vy = v.y; _push = new Vector3(v.x, 0, v.z); _air = true; }
+        public Vector3 Velocity => _push + Vector3.up * (_air ? _vy : 0) + _walk;
 
         public void GoTo(Vector3 p) { _target = p; mode = Mode.GoTo; }
 
@@ -64,11 +78,8 @@ namespace ClientSimNet
         /// <summary>Jump on the puppet's own client (world jump impulse / gravity).</summary>
         public void Jump()
         {
-            if (_air) return;
-            var local = Networking.LocalPlayer; // worlds set locomotion per client; yours is the best guess for theirs
-            float impulse = Utilities.IsValid(local) ? local.GetJumpImpulse() : 3f;
-            _vy = impulse > 0 ? impulse : 3f;
-            _gravity = Utilities.IsValid(local) && local.GetGravityStrength() > 0 ? local.GetGravityStrength() : 1f;
+            if (_air || immobilized || jumpImpulse <= 0) return; // VRChat: impulse 0 = can't jump
+            _vy = jumpImpulse;
             _air = true;
         }
 
@@ -76,7 +87,13 @@ namespace ClientSimNet
         {
             if (_net == null || !Utilities.IsValid(Player)) return;
             if (_possessed) { _simPos = _net.RigPosition; _simRot = Quaternion.Euler(0, _net.RigRotation.eulerAngles.y, 0); _air = false; }
-            else { SimulateOwnClient(Time.deltaTime); Ground(Time.deltaTime); }
+            else
+            {
+                var before = _simPos;
+                if (!immobilized) SimulateOwnClient(Time.deltaTime);
+                _walk = Time.deltaTime > 0 ? (_simPos - before) / Time.deltaTime : Vector3.zero;
+                Ground(Time.deltaTime);
+            }
 
             if (Time.unscaledTime >= _nextPose)
             {
@@ -129,11 +146,11 @@ namespace ClientSimNet
 
         void Ground(float dt)
         {
-            float g = Physics.gravity.magnitude * _gravity;
-            if (_air) { _simPos.y += _vy * dt; _vy -= g * dt; }
+            float g = Physics.gravity.magnitude * gravityStrength;
+            if (_air) { _simPos += (_push + Vector3.up * _vy) * dt; _vy -= g * dt; }
             if (!Physics.Raycast(_simPos + Vector3.up * 1.5f, Vector3.down, out var hit, 50f, GroundMask, QueryTriggerInteraction.Ignore)) return;
             if (!_air) { _simPos.y = hit.point.y; return; }
-            if (_vy <= 0 && _simPos.y <= hit.point.y) { _simPos.y = hit.point.y; _vy = 0; _air = false; }
+            if (_vy <= 0 && _simPos.y <= hit.point.y) { _simPos.y = hit.point.y; _vy = 0; _push = Vector3.zero; _air = false; }
         }
 
         void LateUpdate()
